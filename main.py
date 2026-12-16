@@ -1,46 +1,39 @@
 #!/usr/bin/env python3
-"""Divisor Sum Sprint: sigma(X) for up to 128 values of X below 2^62.
+"""Divisor sum sprint: sigma(X) for X < 2^62, N <= 128.
 
-program/v1 protocol: read the single file in /input (<id>.in), write one
-sigma value per line to /output/<id>.out. Standard library only.
-
-Method, per number: strip small prime factors, deterministic Miller-Rabin
-for 64-bit integers (Sinclair's base set), a perfect-square shortcut, and
-Brent's Pollard rho with a per-number seeded RNG (so both graded runs are
-byte-identical, and the polynomial/start differ from the classic x^2+1
-from 2 that some inputs are built to defeat). Results are cached, so
-repeated inputs cost nothing.
-
-Worst case (many balanced semiprimes) is split across up to 4 forked
-workers over plain pipes when at least 16 hard values are present and more
-than one CPU is available; total CPU work is unchanged, and any fork/pipe
-failure falls back to the single-process path for the affected values.
+Protocol (program/v1): read the single <id>.in file in /input,
+write /output/<id>.out with one sigma value per line.
 """
 import os
+import sys
+import random
 from math import gcd, isqrt
-from random import Random
 
-SMALL_PRIMES = (
-    2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61,
-    67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131, 137,
-    139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199,
-)
-# Deterministic for every n < 2^64.
-MR_BASES = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
+def _small_primes(limit=200):
+    sieve = bytearray(b"\x01") * limit
+    sieve[0:2] = b"\x00\x00"
+    for i in range(2, isqrt(limit) + 1):
+        if sieve[i]:
+            sieve[i*i:limit:i] = b"\x00" * ((limit - 1 - i*i) // i + 1)
+    return [i for i in range(limit) if sieve[i]]
 
+SMALL_PRIMES = _small_primes(200)
+_MR_BASES = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
 
 def is_prime(n):
     if n < 2:
         return False
     for p in SMALL_PRIMES:
+        if p * p > n:
+            return True
         if n % p == 0:
             return n == p
     d = n - 1
     s = 0
-    while d % 2 == 0:
-        d //= 2
+    while d & 1 == 0:
+        d >>= 1
         s += 1
-    for a in MR_BASES:
+    for a in _MR_BASES:
         a %= n
         if a == 0:
             continue
@@ -55,18 +48,17 @@ def is_prime(n):
             return False
     return True
 
-
-def pollard_brent(n, rng):
-    """Return a nontrivial factor of composite n."""
+def _pollard_brent(n, rng):
     if n % 2 == 0:
         return 2
+    if n % 3 == 0:
+        return 3
     while True:
         y = rng.randrange(1, n)
         c = rng.randrange(1, n)
         m = 128
-        g = 1
-        r = 1
-        q = 1
+        g = r = q = 1
+        x = ys = 0
         while g == 1:
             x = y
             for _ in range(r):
@@ -81,145 +73,146 @@ def pollard_brent(n, rng):
                 k += m
             r <<= 1
         if g == n:
-            # Batch overshot: replay the last block one step at a time.
-            g = 1
-            while g == 1:
+            while True:
                 ys = (ys * ys + c) % n
                 g = gcd(abs(x - ys), n)
+                if g > 1:
+                    break
         if g != n:
             return g
-        # Degenerate polynomial for this n; draw a fresh one and retry.
 
-
-def factor_into(n, rng, out):
+def _factor_into(n, out):
     if n == 1:
         return
     if is_prime(n):
-        out[n] = out.get(n, 0) + 1
+        out.append(n)
         return
-    root = isqrt(n)
-    if root * root == n:
-        sub = {}
-        factor_into(root, rng, sub)
-        for p, e in sub.items():
-            out[p] = out.get(p, 0) + 2 * e
+    r = isqrt(n)
+    if r * r == n:
+        _factor_into(r, out)
+        _factor_into(r, out)
         return
-    d = pollard_brent(n, rng)
-    factor_into(d, rng, out)
-    factor_into(n // d, rng, out)
+    rng = random.Random(n ^ 0x9E3779B97F4A7C15)
+    d = _pollard_brent(n, rng)
+    _factor_into(d, out)
+    _factor_into(n // d, out)
 
-
-def sigma(x):
+def sigma(n):
+    if n <= 1:
+        return 1 if n == 1 else 0
     factors = {}
-    n = x
+    x = n
     for p in SMALL_PRIMES:
-        if p * p > n:
+        if p * p > x:
             break
-        while n % p == 0:
+        if x % p == 0:
+            e = 0
+            while x % p == 0:
+                x //= p
+                e += 1
+            factors[p] = e
+        if x == 1:
+            break
+    if x > 1:
+        rest = []
+        _factor_into(x, rest)
+        for p in rest:
             factors[p] = factors.get(p, 0) + 1
-            n //= p
-    if n > 1:
-        factor_into(n, Random(x ^ 0x5DEECE66D), factors)
-    total = 1
+    result = 1
     for p, e in factors.items():
-        total *= (pow(p, e + 1) - 1) // (p - 1)
-    return total
+        result *= (pow(p, e + 1) - 1) // (p - 1)
+    return result
 
-
-def is_hard(x):
-    """True when x needs Pollard rho on a large composite remainder."""
-    n = x
-    for p in SMALL_PRIMES:
-        if p * p > n:
-            return False
-        while n % p == 0:
-            n //= p
-    if n <= 1 or is_prime(n):
-        return False
-    root = isqrt(n)
-    return root * root != n
-
-
-def compute_all(values):
-    """sigma() for each unique value, in input order of first appearance."""
-    uniq = list(dict.fromkeys(values))
-    result = {}
-    hard = [x for x in uniq if is_hard(x)]
-    workers = 1
-    if len(hard) >= 16 and hasattr(os, "fork"):
-        try:
-            workers = min(4, len(os.sched_getaffinity(0)), len(hard) // 8)
-        except (AttributeError, OSError):
-            workers = 1
-    if workers > 1:
-        # Round-robin over descending values balances uneven rho times.
-        chunks = [[] for _ in range(workers)]
-        for i, x in enumerate(sorted(hard, reverse=True)):
-            chunks[i % workers].append(x)
-        pipes = []
-        pids = []
-        try:
-            for chunk in chunks:
-                read_fd, write_fd = os.pipe()
-                pid = os.fork()
-                if pid == 0:  # child: compute, report, exit; never return
-                    try:
-                        os.close(read_fd)
-                        for old_read, _ in pipes:
-                            os.close(old_read)
-                        payload = "".join(
-                            "%d %d\n" % (x, sigma(x)) for x in chunk
-                        ).encode()
-                        while payload:
-                            sent = os.write(write_fd, payload)
-                            payload = payload[sent:]
-                    finally:
-                        os._exit(0)
-                os.close(write_fd)
-                pipes.append((read_fd, chunk))
-                pids.append(pid)
-        except OSError:
-            pass  # chunks not forked are computed below in-process
-        # Easy values overlap with the workers.
-        for x in uniq:
-            if x not in hard:
-                result[x] = sigma(x)
-        for read_fd, chunk in pipes:
-            data = b""
+def _compute_unique_parallel(uniq):
+    """Fork up to 4 workers over pipes; return dict or None on failure."""
+    if not hasattr(os, "fork"):
+        return None
+    workers = min(4, len(uniq))
+    chunks = [uniq[i::workers] for i in range(workers)]
+    pipes = []
+    pids = []
+    try:
+        for chunk in chunks:
+            rfd, wfd = os.pipe()
+            pid = os.fork()
+            if pid == 0:  # child
+                try:
+                    os.close(rfd)
+                    payload = "\n".join(str(sigma(v)) for v in chunk).encode()
+                    view = memoryview(payload)
+                    while view:
+                        view = view[os.write(wfd, view):]
+                except BaseException:
+                    os._exit(1)
+                os._exit(0)
+            os.close(wfd)
+            pipes.append(rfd)
+            pids.append(pid)
+        result = {}
+        for chunk, rfd in zip(chunks, pipes):
+            buf = b""
+            while True:
+                block = os.read(rfd, 65536)
+                if not block:
+                    break
+                buf += block
+            os.close(rfd)
+            vals = buf.split()
+            if len(vals) != len(chunk):
+                raise RuntimeError("short worker output")
+            for v, s in zip(chunk, vals):
+                result[v] = int(s)
+        for pid in pids:
+            _, status = os.waitpid(pid, 0)
+            if status != 0:
+                raise RuntimeError("worker failed")
+        return result
+    except BaseException:
+        for rfd in pipes:
             try:
-                while True:
-                    block = os.read(read_fd, 65536)
-                    if not block:
-                        break
-                    data += block
+                os.close(rfd)
             except OSError:
-                data = b""
-            finally:
-                os.close(read_fd)
-            for line in data.splitlines():
-                x, value = line.split()
-                result[int(x)] = int(value)
+                pass
         for pid in pids:
             try:
                 os.waitpid(pid, 0)
             except OSError:
                 pass
-    for x in uniq:  # single-process path and any fallback remainder
-        if x not in result:
-            result[x] = sigma(x)
-    return [result[x] for x in values]
+        return None
 
+def _compute_all(values):
+    uniq = list(dict.fromkeys(values))  # cache duplicates
+    hard = [v for v in uniq if v > (1 << 40)]
+    cache = None
+    if len(hard) >= 16:
+        cache = _compute_unique_parallel(uniq)
+    if cache is None:  # single-process path / fallback
+        cache = {v: sigma(v) for v in uniq}
+    return [cache[v] for v in values]
 
 def main():
-    name = os.listdir("/input")[0]
-    data = open("/input/" + name, "rb").read().split()
-    count = int(data[0])
-    values = [int(token) for token in data[1:1 + count]]
-    lines = [str(value) for value in compute_all(values)]
-    os.makedirs("/output", exist_ok=True)
-    with open("/output/" + name[:-3] + ".out", "w") as f:
-        f.write("\n".join(lines) + "\n")
-
+    in_dir, out_dir = "/input", "/output"
+    try:
+        names = [f for f in os.listdir(in_dir) if f.endswith(".in")]
+    except OSError:
+        names = []
+    if not names:
+        data = sys.stdin.buffer.read().split()
+        if not data:
+            return
+        n = int(data[0])
+        values = [int(t) for t in data[1:1 + n]]
+        sys.stdout.write("".join(str(s) + "\n" for s in _compute_all(values)))
+        return
+    name = sorted(names)[0]
+    with open(os.path.join(in_dir, name), "rb") as fh:
+        data = fh.read().split()
+    values = [int(t) for t in data[1:1 + int(data[0])]] if data else []
+    results = _compute_all(values)
+    os.makedirs(out_dir, exist_ok=True)
+    out_name = name[:-3] + ".out"
+    with open(os.path.join(out_dir, out_name), "w") as fh:
+        fh.write("".join(str(s) + "\n" for s in results))
 
 if __name__ == "__main__":
     main()
